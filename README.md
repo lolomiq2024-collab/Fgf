@@ -12,6 +12,20 @@
    - إعادة استخراج الرابط عند انتهاء صلاحيته أثناء التشغيل.
    - إيقاف التخطي التلقائي بعد حد أقصى من الأعطال المتتالية لحماية القائمة.
 
+## فهرس القوائم
+
+يُقرأ الفهرس من
+[`playlists.json`](https://github.com/lolomiq2024-collab/yt-playlists/blob/main/playlists.json)
+عند كل استدعاء، فتظهر التعديلات عليه دون تغيير الكود (قد تتأخر دقائق بسبب التخزين المؤقت).
+
+```ts
+const catalog = await loadCatalog(); // [{ kind, name, playlistId | videoId }]
+await manager.openEntry(catalog[0]!); // يستبدل القائمة الحالية ويشغّل
+```
+
+كل عنصر يحمل `name` مع `id` (قائمة تشغيل) أو `video` (فيديو منفرد).
+تشغيل القوائم يحتاج إلى تنفيذ `resolvePlaylistIds` في `StreamExtractor`.
+
 ## التحكم والأذان
 
 ```ts

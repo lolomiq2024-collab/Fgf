@@ -1,5 +1,6 @@
 import { InternalPlayerAdapter, StreamExtractor } from "./interfaces";
 import { createQueueItems, parseYoutubeInput } from "./inputParser";
+import { CatalogEntry } from "./catalog";
 import {
   AppError,
   PlaylistSnapshot,
@@ -22,6 +23,8 @@ export class PlaylistPlaybackManager {
   /** هل يريد المستخدم التشغيل؟ */
   private wantsPlayback = false;
   private interrupted = false;
+  /** يتغير عند تفريغ القائمة، فلا تُضاف نتائج جلب قديمة. */
+  private queueVersion = 0;
   /** يتغير مع كل طلب جديد، فتُهمل نتائج الطلبات الأقدم. */
   private generation = 0;
   /** رقم الطلب الجاري تنفيذه (استخراج أو تحميل أو انتظار قبل التخطي). */
@@ -74,10 +77,34 @@ export class PlaylistPlaybackManager {
     this.listeners.forEach((fn) => fn(snap));
   }
 
+  /** إيقاف التشغيل وتفريغ القائمة. */
+  clear(): void {
+    this.queueVersion += 1;
+    this.items = [];
+    this.currentIndex = -1;
+    this.consecutiveFailures = 0;
+    this.lastError = undefined;
+    this.stop();
+  }
+
+  /** يستبدل القائمة الحالية بعنصر من الفهرس ويشغّله. */
+  async openEntry(entry: CatalogEntry): Promise<void> {
+    if (entry.kind === "playlist" && !this.extractor.resolvePlaylistIds) {
+      throw new Error("مصدر الاستخراج لا يدعم قوائم التشغيل.");
+    }
+    this.clear();
+    await this.addInput(
+      entry.kind === "playlist"
+        ? `https://www.youtube.com/playlist?list=${entry.playlistId}`
+        : entry.videoId
+    );
+  }
+
   async addInput(rawInput: string, autoPlayIfIdle = true): Promise<void> {
     const parsed = parseYoutubeInput(rawInput);
     let ids = parsed.videoIds;
     let startOffset = 0;
+    const queueVersion = this.queueVersion;
 
     if (parsed.playlistId && this.extractor.resolvePlaylistIds) {
       try {
@@ -94,6 +121,7 @@ export class PlaylistPlaybackManager {
           ids = [...parsed.videoIds, ...playlistIds];
         }
       } catch {
+        if (queueVersion !== this.queueVersion) return;
         this.lastError = {
           kind: "network",
           message: "تعذر جلب عناصر قائمة التشغيل بالكامل.",
@@ -103,7 +131,7 @@ export class PlaylistPlaybackManager {
       }
     }
 
-    if (ids.length === 0) return;
+    if (queueVersion !== this.queueVersion || ids.length === 0) return;
 
     const wasEmpty = this.items.length === 0;
     this.items.push(...createQueueItems(ids));

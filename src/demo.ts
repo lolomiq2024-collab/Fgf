@@ -1,5 +1,6 @@
 import { InternalPlayerAdapter, StreamExtractor } from "./interfaces";
 import { PlaylistPlaybackManager } from "./queueManager";
+import { loadCatalog } from "./catalog";
 
 // مثال مبدئي لتجربة التشغيل؛ استبدله بمصدر الاستخراج ومشغّل الوسائط الفعلي
 const mockExtractor: StreamExtractor = {
@@ -38,7 +39,11 @@ async function run() {
     );
   });
 
-  await manager.addInput("https://www.youtube.com/playlist?list=PL12345");
+  const catalog = await loadCatalog();
+  catalog.forEach((entry, i) => console.log(`${i + 1}. ${entry.name} (${entry.kind})`));
+
+  const [first] = catalog;
+  if (first) await manager.openEntry(first);
 }
 
-void run();
+run().catch((error) => console.error(error));
