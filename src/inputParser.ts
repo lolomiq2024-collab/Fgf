@@ -1,8 +1,12 @@
-import type { ParsedInput } from "./types.js";
+import { QueueItem } from "./types";
+
+export interface ParsedInput {
+  videoIds: string[];
+  playlistId?: string;
+}
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
-const PLAYLIST_ID = /^(?:PL|UU|LL|FL|OLAK5uy_|RD)[A-Za-z0-9_-]{10,}$/;
-
+const PLAYLIST_ID = /^[A-Za-z0-9_-]+$/;
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
@@ -11,65 +15,51 @@ const YOUTUBE_HOSTS = new Set([
   "youtube-nocookie.com",
   "www.youtube-nocookie.com",
 ]);
+const PATH_PREFIXES = new Set(["shorts", "embed", "live", "v"]);
 
-const PATH_PREFIXES = new Set(["embed", "shorts", "live", "v"]);
+export function parseYoutubeInput(rawInput: string): ParsedInput {
+  const trimmed = rawInput.trim();
+  if (VIDEO_ID.test(trimmed)) return { videoIds: [trimmed] };
 
-/** Accepts "90", "90s", "1m30s", "1h2m3s". Anything else is 0. */
-function parseStartTime(value: string | null): number {
-  if (!value) return 0;
-  if (/^\d+$/.test(value)) return Number(value);
-  const match = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
-  if (!match) return 0;
-  const [, h = "0", m = "0", s = "0"] = match;
-  return Number(h) * 3600 + Number(m) * 60 + Number(s);
-}
-
-function toUrl(text: string): URL | null {
+  let url: URL;
   try {
-    return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
   } catch {
-    return null;
+    return { videoIds: [] };
   }
-}
 
-/**
- * Parse a YouTube URL, a bare video ID or a bare playlist ID.
- * Returns null when the input is not recognised.
- */
-export function parseInput(input: string): ParsedInput | null {
-  const text = input.trim();
-  if (!text) return null;
-  if (VIDEO_ID.test(text)) return { kind: "video", videoId: text, startSeconds: 0 };
-  if (PLAYLIST_ID.test(text)) return { kind: "playlist", playlistId: text };
-
-  const url = toUrl(text);
-  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return null;
+  if (url.protocol !== "https:" && url.protocol !== "http:") return { videoIds: [] };
 
   const host = url.hostname.toLowerCase();
   const segments = url.pathname.split("/").filter(Boolean);
-  let videoId: string | null = null;
+  let id: string | null | undefined;
 
   if (host === "youtu.be") {
-    videoId = segments[0] ?? null;
+    id = segments[0];
   } else if (YOUTUBE_HOSTS.has(host)) {
-    if (segments[0] === "watch") {
-      videoId = url.searchParams.get("v");
-    } else if (PATH_PREFIXES.has(segments[0] ?? "")) {
-      videoId = segments[1] ?? null;
-    }
+    if (segments[0] === "watch") id = url.searchParams.get("v");
+    else if (PATH_PREFIXES.has(segments[0] ?? "")) id = segments[1];
   } else {
-    return null;
+    return { videoIds: [] };
   }
 
   const list = url.searchParams.get("list");
-  const playlistId = list && /^[A-Za-z0-9_-]+$/.test(list) ? list : undefined;
+  return {
+    // "videoseries" طوله 11 حرفاً لكنه ليس معرّف فيديو.
+    videoIds: id && id !== "videoseries" && VIDEO_ID.test(id) ? [id] : [],
+    playlistId: list && PLAYLIST_ID.test(list) ? list : undefined,
+  };
+}
 
-  // "/embed/videoseries?list=..." is a playlist, although the segment is 11 characters long.
-  if (videoId && videoId !== "videoseries" && VIDEO_ID.test(videoId)) {
-    const startSeconds = parseStartTime(url.searchParams.get("t") ?? url.searchParams.get("start"));
-    return { kind: "video", videoId, startSeconds, ...(playlistId ? { playlistId } : {}) };
-  }
+let itemSequence = 0;
 
-  const isPlaylistPage = segments[0] === "playlist" || videoId === "videoseries";
-  return isPlaylistPage && playlistId ? { kind: "playlist", playlistId } : null;
+export function createQueueItems(videoIds: string[]): QueueItem[] {
+  return videoIds.map((videoId) => ({
+    id: `${videoId}_${Date.now()}_${++itemSequence}`,
+    videoId,
+    title: `Media (${videoId})`,
+    sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    status: "queued",
+    retryCount: 0,
+  }));
 }

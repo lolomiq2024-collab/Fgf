@@ -1,289 +1,512 @@
-import { parseInput } from "./inputParser.js";
-import type { QueueListener, VideoPlayer } from "./interfaces.js";
-import type { NewQueueItem, PlaybackStatus, QueueItem, QueueState, RepeatMode } from "./types.js";
+import { InternalPlayerAdapter, StreamExtractor } from "./interfaces";
+import { createQueueItems, parseYoutubeInput } from "./inputParser";
+import {
+  AppError,
+  PlaylistSnapshot,
+  QueueItem,
+  RepeatMode,
+} from "./types";
 
-export class QueueManager {
+const MAX_RETRIES = 2;
+const MAX_CONSECUTIVE_FAILURES = 5;
+
+export class PlaylistPlaybackManager {
   private items: QueueItem[] = [];
   private currentIndex = -1;
-  private status: PlaybackStatus = "idle";
-  private repeat: RepeatMode = "off";
-  /** True once the current item has been handed to the player. */
-  private loaded = false;
-  /** Set during an interruption: should playback restart when it ends? */
-  private resumeAfter = false;
-  private nextId = 1;
-  private consecutiveErrors = 0;
-  private readonly listeners = new Set<QueueListener>();
+  private playerState: PlaylistSnapshot["playerState"] = "idle";
+  private repeatMode: RepeatMode = "none";
+  private consecutiveFailures = 0;
+  private lastError?: AppError;
+  private listeners = new Set<(snapshot: PlaylistSnapshot) => void>();
 
-  constructor(private readonly player: VideoPlayer) {
-    player.onEnded(() => this.handleEnded());
-    player.onError(() => this.handleError());
-  }
+  /** هل يريد المستخدم التشغيل؟ */
+  private wantsPlayback = false;
+  private interrupted = false;
+  /** يتغير مع كل طلب جديد، فتُهمل نتائج الطلبات الأقدم. */
+  private generation = 0;
+  /** رقم الطلب الجاري تنفيذه (استخراج أو تحميل أو انتظار قبل التخطي). */
+  private pendingGeneration?: number;
+  /** رقم آخر طلب سلّم مساراً للمشغّل. */
+  private playerGeneration?: number;
+  /** العنصر المحمّل فعلاً في المشغّل. */
+  private loadedItem?: QueueItem;
+  /** خطأ أبلغ عنه المشغّل أثناء تنفيذ loadAndPlay. */
+  private loadError?: string;
 
-  getState(): QueueState {
-    return {
-      items: this.items.map((item) => ({ ...item })),
-      currentIndex: this.currentIndex,
-      status: this.status,
-      repeat: this.repeat,
-    };
-  }
+  constructor(
+    private readonly extractor: StreamExtractor,
+    private readonly player: InternalPlayerAdapter
+  ) {
+    this.player.onEnded(() => {
+      void this.handleTrackEnded();
+    });
 
-  /** Returns a function that removes the listener. */
-  subscribe(listener: QueueListener): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  add(item: NewQueueItem): QueueItem {
-    const entry: QueueItem = {
-      id: `q${this.nextId++}`,
-      videoId: item.videoId,
-      startSeconds: item.startSeconds ?? 0,
-      ...(item.title !== undefined ? { title: item.title } : {}),
-    };
-    this.items.push(entry);
-    if (this.currentIndex === -1) this.currentIndex = this.items.length - 1;
-    this.emit();
-    return { ...entry };
-  }
-
-  /**
-   * Add a video from a URL or ID. Returns null for unrecognised input and for
-   * playlist-only links: expanding a playlist needs the YouTube API.
-   */
-  addFromInput(input: string, title?: string): QueueItem | null {
-    const parsed = parseInput(input);
-    if (parsed?.kind !== "video") return null;
-    return this.add({
-      videoId: parsed.videoId,
-      startSeconds: parsed.startSeconds,
-      ...(title !== undefined ? { title } : {}),
+    this.player.onError((message) => {
+      void this.handlePlaybackError(message);
     });
   }
 
-  remove(id: string): boolean {
-    const index = this.items.findIndex((item) => item.id === id);
-    if (index === -1) return false;
-    const removedCurrent = index === this.currentIndex;
-    this.items.splice(index, 1);
-
-    if (index < this.currentIndex) {
-      this.currentIndex--;
-    } else if (removedCurrent) {
-      const wasActive = this.status === "playing";
-      if (this.items.length === 0 || (index >= this.items.length && this.repeat !== "all" && wasActive)) {
-        this.reset();
-      } else {
-        this.moveTo(index < this.items.length ? index : 0);
-      }
-    }
-    this.emit();
-    return true;
+  subscribe(listener: (snapshot: PlaylistSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => this.listeners.delete(listener);
   }
 
-  /** Move an item to a new position; the current item stays current. */
-  move(id: string, toIndex: number): boolean {
-    const from = this.items.findIndex((item) => item.id === id);
-    if (from === -1 || !Number.isInteger(toIndex) || toIndex < 0 || toIndex >= this.items.length) {
-      return false;
-    }
-    const currentId = this.items[this.currentIndex]?.id;
-    const [item] = this.items.splice(from, 1);
-    this.items.splice(toIndex, 0, item!);
-    this.currentIndex = this.items.findIndex((entry) => entry.id === currentId);
-    this.emit();
-    return true;
+  getSnapshot(): PlaylistSnapshot {
+    return {
+      items: this.items.map((item) => ({ ...item })),
+      currentIndex: this.currentIndex,
+      playerState: this.playerState,
+      repeatMode: this.repeatMode,
+      consecutiveFailures: this.consecutiveFailures,
+      interrupted: this.interrupted,
+      lastError: this.lastError,
+    };
   }
 
-  clear(): void {
-    this.items = [];
-    this.reset();
-    this.emit();
-  }
-
-  setRepeat(mode: RepeatMode): void {
-    this.repeat = mode;
-    this.emit();
-  }
-
-  /** Start or resume playback. Ignored during an interruption, except to resume afterwards. */
-  play(): void {
-    if (this.items.length === 0) return;
-    this.consecutiveErrors = 0;
-    if (this.status === "interrupted") {
-      this.resumeAfter = true;
-    } else if (this.status === "paused" && this.loaded) {
-      this.status = "playing";
-      this.player.play();
-    } else if (this.status !== "playing") {
-      if (this.currentIndex === -1) this.currentIndex = 0;
-      this.status = "playing";
-      this.loadCurrent();
-    }
-    this.emit();
-  }
-
-  pause(): void {
-    if (this.status === "playing") {
-      this.status = "paused";
-      this.player.pause();
-    } else if (this.status === "interrupted") {
-      this.resumeAfter = false;
-    } else {
-      return;
-    }
-    this.emit();
-  }
-
-  stop(): void {
-    const interrupted = this.status === "interrupted";
-    this.player.stop();
-    this.loaded = false;
-    this.resumeAfter = false;
-    if (!interrupted) this.status = "idle";
-    this.emit();
-  }
-
-  /** Select an item by ID and play it (after the interruption, if one is active). */
-  playItem(id: string): boolean {
-    const index = this.items.findIndex((item) => item.id === id);
-    if (index === -1) return false;
-    this.consecutiveErrors = 0;
-    this.currentIndex = index;
-    this.loaded = false;
-    if (this.status === "interrupted") {
-      this.resumeAfter = true;
-    } else {
-      this.status = "playing";
-      this.loadCurrent();
-    }
-    this.emit();
-    return true;
-  }
-
-  next(): boolean {
-    return this.step(1);
-  }
-
-  previous(): boolean {
-    return this.step(-1);
-  }
-
-  /** Call when something must silence the player, e.g. the adhan starting. Safe to call twice. */
-  beginInterruption(): void {
-    if (this.status === "interrupted") return;
-    this.resumeAfter = this.status === "playing";
-    if (this.resumeAfter) this.player.pause();
-    this.status = "interrupted";
-    this.emit();
-  }
-
-  /** Call when the interruption is over. Playback restarts only if it was running before. */
-  endInterruption(): void {
-    if (this.status !== "interrupted") return;
-    if (this.resumeAfter && this.items.length > 0) {
-      this.status = "playing";
-      if (this.loaded) this.player.play();
-      else this.loadCurrent();
-    } else {
-      this.status = this.loaded ? "paused" : "idle";
-    }
-    this.resumeAfter = false;
-    this.emit();
-  }
-
-  private step(delta: 1 | -1): boolean {
-    const count = this.items.length;
-    if (count === 0) return false;
-    let index = this.currentIndex + delta;
-    if (index < 0 || index >= count) {
-      if (this.repeat !== "all") return false;
-      index = (index + count) % count;
-    }
-    this.consecutiveErrors = 0;
-    this.moveTo(index);
-    this.emit();
-    return true;
-  }
-
-  /** Change the current item, loading it right away only if playback is running. */
-  private moveTo(index: number): void {
-    this.currentIndex = index;
-    this.loaded = false;
-    if (this.status === "playing") {
-      this.loadCurrent();
-    } else {
-      // Drop the old video so that it cannot be resumed by mistake.
-      this.player.stop();
-      if (this.status === "paused") this.status = "idle";
-    }
-  }
-
-  private loadCurrent(): void {
-    const item = this.items[this.currentIndex];
-    if (!item) return;
-    this.loaded = true;
-    this.player.load(item.videoId, item.startSeconds);
-  }
-
-  private reset(): void {
-    this.player.stop();
-    this.currentIndex = -1;
-    this.loaded = false;
-    this.resumeAfter = false;
-    if (this.status !== "interrupted") this.status = "idle";
-  }
-
-  private handleEnded(): void {
-    // Late events from a paused, interrupted or stopped player are ignored.
-    if (this.status !== "playing") return;
-    this.consecutiveErrors = 0;
-    if (this.repeat === "one") {
-      this.loadCurrent();
-      this.emit();
-    } else {
-      this.advance();
-    }
-  }
-
-  private handleError(): void {
-    if (!this.loaded) return;
-    if (this.status !== "playing") {
-      // Reload the item the next time playback starts.
-      this.loaded = false;
-      if (this.status === "paused") this.status = "idle";
-      this.emit();
-      return;
-    }
-    // Skip broken videos, but give up once every item has failed in a row.
-    this.consecutiveErrors++;
-    if (this.consecutiveErrors >= this.items.length) this.finish();
-    else this.advance();
-  }
-
-  private advance(): void {
-    const atEnd = this.currentIndex >= this.items.length - 1;
-    if (atEnd && this.repeat !== "all") {
-      this.finish();
-      return;
-    }
-    this.currentIndex = atEnd ? 0 : this.currentIndex + 1;
-    this.loadCurrent();
-    this.emit();
-  }
-
-  private finish(): void {
-    this.player.stop();
-    this.loaded = false;
-    this.status = "idle";
+  setRepeatMode(mode: RepeatMode): void {
+    this.repeatMode = mode;
     this.emit();
   }
 
   private emit(): void {
-    const state = this.getState();
-    for (const listener of this.listeners) listener(state);
+    const snap = this.getSnapshot();
+    this.listeners.forEach((fn) => fn(snap));
+  }
+
+  async addInput(rawInput: string, autoPlayIfIdle = true): Promise<void> {
+    const parsed = parseYoutubeInput(rawInput);
+    let ids = parsed.videoIds;
+    let startOffset = 0;
+
+    if (parsed.playlistId && this.extractor.resolvePlaylistIds) {
+      try {
+        const playlistIds = await this.extractor.resolvePlaylistIds(
+          parsed.playlistId
+        );
+        const [videoId] = parsed.videoIds;
+        const position = videoId ? playlistIds.indexOf(videoId) : -1;
+        if (position >= 0) {
+          // الفيديو ضمن القائمة: لا نكرره، ونبدأ منه.
+          ids = playlistIds;
+          startOffset = position;
+        } else {
+          ids = [...parsed.videoIds, ...playlistIds];
+        }
+      } catch {
+        this.lastError = {
+          kind: "network",
+          message: "تعذر جلب عناصر قائمة التشغيل بالكامل.",
+          retryable: true,
+        };
+        this.emit();
+      }
+    }
+
+    if (ids.length === 0) return;
+
+    const wasEmpty = this.items.length === 0;
+    this.items.push(...createQueueItems(ids));
+    this.emit();
+
+    if (autoPlayIfIdle && this.currentIndex === -1) {
+      await this.playAt(wasEmpty ? startOffset : 0);
+    } else {
+      void this.prefetchNext();
+    }
+  }
+
+  /** تشغيل عنصر. أثناء المقاطعة يُجهَّز ويبدأ بعد انتهائها. */
+  async playAt(index: number): Promise<void> {
+    const item = this.items[index];
+    if (!item) return;
+
+    this.consecutiveFailures = 0;
+    this.wantsPlayback = true;
+    item.retryCount = 0;
+    await this.load(item);
+  }
+
+  async playNext(): Promise<void> {
+    const next = this.indexAfter(this.currentIndex);
+    if (next !== undefined) await this.playAt(next);
+  }
+
+  async playPrevious(): Promise<void> {
+    if (this.currentIndex > 0) {
+      await this.playAt(this.currentIndex - 1);
+    } else if (this.currentIndex === 0 && this.repeatMode === "all") {
+      await this.playAt(this.items.length - 1);
+    }
+  }
+
+  pause(): void {
+    this.wantsPlayback = false;
+    this.halt();
+  }
+
+  async resume(): Promise<void> {
+    if (this.items.length === 0) return;
+    this.wantsPlayback = true;
+    this.consecutiveFailures = 0;
+    await this.continuePlayback();
+  }
+
+  stop(): void {
+    this.wantsPlayback = false;
+    this.unload();
+    this.playerState = "idle";
+    this.emit();
+  }
+
+  /** تُستدعى عند بدء الأذان أو أي مقاطعة. */
+  beginInterruption(): void {
+    if (this.interrupted) return;
+    this.interrupted = true;
+    this.halt();
+  }
+
+  /** تُستدعى بعد المقاطعة؛ يُستأنف التشغيل فقط إن لم يوقفه المستخدم. */
+  async endInterruption(): Promise<void> {
+    if (!this.interrupted) return;
+    this.interrupted = false;
+    if (this.wantsPlayback) await this.continuePlayback();
+    else this.emit();
+  }
+
+  removeAt(index: number): void {
+    if (index < 0 || index >= this.items.length) return;
+
+    const removingCurrent = index === this.currentIndex;
+    this.items.splice(index, 1);
+
+    if (index < this.currentIndex) {
+      this.currentIndex -= 1;
+    } else if (removingCurrent) {
+      this.unload();
+      let next: number | undefined = index;
+      if (index >= this.items.length) {
+        next = this.repeatMode === "all" && this.items.length ? 0 : undefined;
+      }
+
+      if (this.wantsPlayback && next !== undefined) {
+        void this.playAt(next);
+        return;
+      }
+
+      this.wantsPlayback = false;
+      this.currentIndex = Math.min(index, this.items.length - 1);
+      this.playerState = "idle";
+    }
+
+    this.emit();
+  }
+
+  async retryItem(index: number): Promise<void> {
+    await this.playAt(index);
+  }
+
+  private canPlay(): boolean {
+    return this.wantsPlayback && !this.interrupted;
+  }
+
+  /** إيقاف مؤقت للمشغّل دون إلغاء الطلب الجاري. */
+  private halt(): void {
+    if (this.loadedItem && this.playerState === "playing") this.player.pause();
+    if (["playing", "loading", "buffering"].includes(this.playerState)) {
+      this.playerState = "paused";
+    }
+    this.emit();
+  }
+
+  private async continuePlayback(): Promise<void> {
+    if (this.interrupted) {
+      this.emit();
+    } else if (this.loadedItem) {
+      if (this.playerState !== "playing") {
+        this.player.resume();
+        this.playerState = "playing";
+      }
+      this.emit();
+    } else if (this.pendingGeneration === this.generation) {
+      // الطلب الجاري سيبدأ التشغيل عند اكتماله.
+      this.playerState = "loading";
+      this.emit();
+    } else {
+      const item = this.items[this.currentIndex] ?? this.items[0];
+      if (!item) return;
+      item.retryCount = 0;
+      await this.load(item);
+    }
+  }
+
+  /** إلغاء أي طلب جارٍ وتفريغ المشغّل. */
+  private unload(): void {
+    this.generation += 1;
+    this.pendingGeneration = undefined;
+    this.loadedItem = undefined;
+    this.player.stop();
+  }
+
+  private async load(item: QueueItem): Promise<void> {
+    const previous = this.items[this.currentIndex];
+    if (previous && previous !== item && previous.status !== "error") {
+      previous.status = previous.stream ? "ready" : "queued";
+    }
+
+    this.unload();
+    const generation = this.generation;
+    const isStale = () => generation !== this.generation;
+    this.pendingGeneration = generation;
+    this.currentIndex = this.items.indexOf(item);
+    this.lastError = undefined;
+    this.loadError = undefined;
+    this.playerState = this.canPlay() ? "loading" : "paused";
+    item.status = "resolving";
+    item.error = undefined;
+    this.emit();
+
+    try {
+      if (!item.stream || Date.now() >= item.stream.expiresAt - 10_000) {
+        const resolved = await this.withRetry(
+          () => this.extractor.resolveVideo(item.videoId),
+          isStale
+        );
+        if (isStale()) return;
+        item.title = resolved.title || item.title;
+        item.stream = resolved.stream;
+      }
+
+      if (!item.stream) {
+        throw {
+          kind: "unavailable",
+          message: "لا يوجد مسار بث متاح لهذا العنصر.",
+          retryable: false,
+        } satisfies AppError;
+      }
+
+      if (!this.canPlay()) {
+        item.status = "ready";
+        this.pendingGeneration = undefined;
+        this.playerState = "paused";
+        this.emit();
+        return;
+      }
+
+      this.playerState = "buffering";
+      this.emit();
+
+      this.playerGeneration = generation;
+      await this.player.loadAndPlay(item.stream);
+
+      if (isStale()) {
+        // اكتمل تحميل قديم بعد إلغائه: لا نتركه يعمل.
+        if (this.playerGeneration === generation) this.player.stop();
+        return;
+      }
+      if (this.loadError !== undefined) {
+        throw {
+          kind: "playback_error",
+          message: this.loadError,
+          retryable: true,
+        } satisfies AppError;
+      }
+
+      this.pendingGeneration = undefined;
+      this.loadedItem = item;
+      item.status = "playing";
+      if (this.canPlay()) {
+        this.playerState = "playing";
+      } else {
+        this.player.pause();
+        this.playerState = "paused";
+      }
+      this.emit();
+
+      void this.prefetchNext();
+    } catch (err) {
+      if (isStale()) return;
+      const error = this.normalizeError(err);
+      if (error.kind === "playback_error" && item.retryCount < 1) {
+        await this.reextract(item);
+      } else {
+        await this.handleItemFailure(item, error);
+      }
+    }
+  }
+
+  /** محاولة واحدة برابط بث جديد. */
+  private async reextract(item: QueueItem): Promise<void> {
+    item.retryCount += 1;
+    item.stream = undefined;
+    await this.load(item);
+  }
+
+  private indexAfter(index: number): number | undefined {
+    if (index + 1 < this.items.length) return index + 1;
+    return this.repeatMode === "all" && this.items.length ? 0 : undefined;
+  }
+
+  private async prefetchNext(): Promise<void> {
+    if (this.repeatMode === "one") return;
+    const nextIdx = this.indexAfter(this.currentIndex);
+    if (nextIdx === undefined || nextIdx === this.currentIndex) return;
+
+    const nextItem = this.items[nextIdx];
+    if (!nextItem) return;
+    if (nextItem.stream && Date.now() < nextItem.stream.expiresAt - 15_000) {
+      return;
+    }
+
+    try {
+      const resolved = await this.extractor.resolveVideo(nextItem.videoId);
+      // أصبح العنصر هو الحالي: طلب التشغيل يتولى استخراجه.
+      if (this.items[this.currentIndex] === nextItem) return;
+      nextItem.title = resolved.title || nextItem.title;
+      nextItem.stream = resolved.stream;
+      if (nextItem.status === "queued") {
+        nextItem.status = "ready";
+      }
+      this.emit();
+    } catch {
+      // الفشل أثناء التجهيز المسبق لا يوقف التشغيل الحالي
+    }
+  }
+
+  private async handleTrackEnded(): Promise<void> {
+    const item = this.loadedItem;
+    // نتجاهل الأحداث المتأخرة أثناء الإيقاف أو المقاطعة.
+    if (!item || !this.canPlay()) return;
+
+    item.status = "ready";
+    item.retryCount = 0;
+    this.consecutiveFailures = 0;
+    this.loadedItem = undefined;
+
+    const next =
+      this.repeatMode === "one"
+        ? this.currentIndex
+        : this.indexAfter(this.currentIndex);
+    const nextItem = next === undefined ? undefined : this.items[next];
+
+    if (nextItem) {
+      nextItem.retryCount = 0;
+      await this.load(nextItem);
+    } else {
+      this.finish("ended");
+    }
+  }
+
+  private async handlePlaybackError(message: string): Promise<void> {
+    const item = this.loadedItem;
+
+    if (!item) {
+      if (
+        this.pendingGeneration === this.generation &&
+        this.playerGeneration === this.generation
+      ) {
+        this.loadError = message;
+      }
+      return;
+    }
+
+    if (!this.canPlay()) {
+      // يُعاد الاستخراج عند الاستئناف.
+      this.loadedItem = undefined;
+      item.stream = undefined;
+      item.status = "queued";
+      this.emit();
+      return;
+    }
+
+    if (item.retryCount < 1) {
+      await this.reextract(item);
+      return;
+    }
+
+    this.unload();
+    await this.handleItemFailure(item, {
+      kind: "playback_error",
+      message,
+      retryable: true,
+    });
+  }
+
+  private async handleItemFailure(item: QueueItem, error: AppError): Promise<void> {
+    const generation = this.generation;
+    this.pendingGeneration = generation;
+    item.status = "error";
+    item.error = error;
+    item.stream = undefined;
+    this.lastError = error;
+    this.consecutiveFailures += 1;
+    this.playerState = "error";
+    this.emit();
+
+    if (
+      this.consecutiveFailures >=
+      Math.min(MAX_CONSECUTIVE_FAILURES, this.items.length)
+    ) {
+      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        this.lastError = {
+          kind: error.kind,
+          message: "تم إيقاف التخطي التلقائي بعد فشل عدة عناصر متتالية.",
+          retryable: true,
+        };
+      }
+      this.finish("error");
+      return;
+    }
+
+    await new Promise((r) => setTimeout(r, 800));
+    if (generation !== this.generation) return;
+
+    const next = this.indexAfter(this.items.indexOf(item));
+    const nextItem = next === undefined ? undefined : this.items[next];
+    if (nextItem) {
+      nextItem.retryCount = 0;
+      await this.load(nextItem);
+    } else {
+      this.finish("ended");
+    }
+  }
+
+  private finish(state: "ended" | "error"): void {
+    this.wantsPlayback = false;
+    this.pendingGeneration = undefined;
+    this.playerState = state;
+    this.emit();
+  }
+
+  private async withRetry<T>(
+    fn: () => Promise<T>,
+    isCancelled: () => boolean
+  ): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await fn();
+      } catch (err) {
+        attempt += 1;
+        if (attempt > MAX_RETRIES || isCancelled()) throw err;
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+  }
+
+  private normalizeError(err: unknown): AppError {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "kind" in err &&
+      "message" in err
+    ) {
+      return err as AppError;
+    }
+    return {
+      kind: "network",
+      message: err instanceof Error ? err.message : "حدث خطأ غير متوقع.",
+      retryable: true,
+    };
   }
 }

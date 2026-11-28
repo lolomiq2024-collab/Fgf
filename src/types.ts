@@ -1,29 +1,57 @@
-export type ParsedInput =
-  | { kind: "video"; videoId: string; startSeconds: number; playlistId?: string }
-  | { kind: "playlist"; playlistId: string };
+export type ItemStatus =
+  | "queued"
+  | "resolving"
+  | "ready"
+  | "playing"
+  | "error";
+
+export type PlayerState =
+  | "idle"
+  | "loading"
+  | "playing"
+  | "paused"
+  | "buffering"
+  | "ended"
+  | "error";
+
+export type ErrorKind =
+  | "network"
+  | "expired_stream"
+  | "unavailable"
+  | "playback_error";
+
+export type RepeatMode = "none" | "one" | "all";
+
+export interface AppError {
+  kind: ErrorKind;
+  message: string;
+  retryable: boolean;
+}
+
+export interface StreamSource {
+  url: string;
+  mimeType: string;
+  expiresAt: number;
+}
 
 export interface QueueItem {
-  /** Unique per queue entry, so the same video can be queued twice. */
   id: string;
   videoId: string;
-  title?: string;
-  startSeconds: number;
+  title: string;
+  sourceUrl: string;
+  stream?: StreamSource;
+  status: ItemStatus;
+  error?: AppError;
+  retryCount: number;
 }
 
-export interface NewQueueItem {
-  videoId: string;
-  title?: string;
-  startSeconds?: number;
-}
-
-export type PlaybackStatus = "idle" | "playing" | "paused" | "interrupted";
-
-export type RepeatMode = "off" | "one" | "all";
-
-export interface QueueState {
-  items: readonly QueueItem[];
-  /** -1 when nothing is selected. */
+export interface PlaylistSnapshot {
+  items: QueueItem[];
   currentIndex: number;
-  status: PlaybackStatus;
-  repeat: RepeatMode;
+  playerState: PlayerState;
+  repeatMode: RepeatMode;
+  consecutiveFailures: number;
+  /** true أثناء المقاطعة (مثل الأذان). */
+  interrupted: boolean;
+  lastError?: AppError;
 }

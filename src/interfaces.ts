@@ -1,20 +1,21 @@
-import type { QueueState } from "./types.js";
+import { StreamSource } from "./types";
 
-/**
- * Adapter between the queue and a real player (YouTube IFrame API,
- * an Android WebView bridge, a test double, ...).
- */
-export interface VideoPlayer {
-  /** Load a video and start playing it. */
-  load(videoId: string, startSeconds: number): void;
-  /** Resume the loaded video from where it was paused. */
-  play(): void;
-  pause(): void;
-  stop(): void;
-  /** Register the callback fired when the loaded video finishes. */
-  onEnded(callback: () => void): void;
-  /** Register the callback fired when the loaded video cannot be played. */
-  onError(callback: (reason: string) => void): void;
+export interface ResolvedMedia {
+  title: string;
+  stream: StreamSource;
 }
 
-export type QueueListener = (state: QueueState) => void;
+export interface StreamExtractor {
+  resolveVideo(videoId: string): Promise<ResolvedMedia>;
+  resolvePlaylistIds?(playlistId: string): Promise<string[]>;
+}
+
+export interface InternalPlayerAdapter {
+  loadAndPlay(stream: StreamSource): Promise<void>;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+  seekTo(positionMs: number): void;
+  onEnded(callback: () => void): void;
+  onError(callback: (message: string) => void): void;
+}

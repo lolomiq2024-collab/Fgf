@@ -1,58 +1,40 @@
-# youtube-queue-player-module
+# YouTube Queue & Internal Player Module
 
-وحدة TypeScript لإدارة قائمة تشغيل فيديوهات يوتيوب، مستقلة عن أي إطار عمل،
-وتدعم الإيقاف المؤقت أثناء الأذان ثم الاستئناف بعده.
+وحدة برمجية مستقلة (`Module`) لإدارة روابط وقوائم التشغيل، وتجهيز العناصر مسبقاً (`Prefetch`)، وتشغيلها عبر مشغّل وسائط داخلي (`InternalPlayerAdapter`) مع معالجة مرنة للأخطاء.
 
-## التشغيل
+## المعمارية
+
+1. **طبقة الإدخال والتحليل (`src/inputParser.ts`):** تحليل الروابط الفردية وروابط القوائم واستخراج المعرفات وبناء عناصر القائمة.
+2. **العقود والواجهات (`src/types.ts`, `src/interfaces.ts`):** فصل منطق القائمة والحالة عن مصدر الاستخراج (`StreamExtractor`) ومحرّك التشغيل (`InternalPlayerAdapter`).
+3. **إدارة القائمة والأخطاء (`src/queueManager.ts`):**
+   - التجهيز المسبق للعنصر التالي في الخلفية.
+   - إعادة المحاولة التدريجية لأخطاء الشبكة.
+   - إعادة استخراج الرابط عند انتهاء صلاحيته أثناء التشغيل.
+   - إيقاف التخطي التلقائي بعد حد أقصى من الأعطال المتتالية لحماية القائمة.
+
+## التحكم والأذان
+
+```ts
+manager.pause();
+await manager.resume();
+manager.stop();
+
+manager.beginInterruption(); // عند بدء الأذان
+await manager.endInterruption(); // بعد انتهائه
+```
+
+- لا يُستأنف التشغيل بعد الأذان إذا كان المستخدم قد أوقفه، قبله أو أثناءه.
+- أي طلب تشغيل أثناء الأذان يبدأ بعد انتهائه.
+- يجب أن يحترم المشغّل `pause()` و`stop()` حتى أثناء تنفيذ `loadAndPlay`.
+
+## التشغيل والبناء
 
 ```bash
 npm install
 npm run build
-npm run demo
+npm start
 ```
 
-## الاستخدام
+## ربط المشغّل ومصدر الاستخراج
 
-```ts
-import { QueueManager, type VideoPlayer } from "youtube-queue-player-module";
-
-const player: VideoPlayer = createMyPlayer(); // محوّلك الخاص
-const queue = new QueueManager(player);
-
-queue.addFromInput("https://youtu.be/dQw4w9WgXcQ?t=30");
-queue.play();
-
-// عند بدء الأذان
-queue.beginInterruption();
-// بعد انتهائه
-queue.endInterruption();
-```
-
-## الملفات
-
-| الملف | الدور |
-|---|---|
-| `src/types.ts` | أنواع البيانات |
-| `src/interfaces.ts` | واجهة المشغّل `VideoPlayer` والمستمع `QueueListener` |
-| `src/inputParser.ts` | تحليل الروابط والمعرّفات |
-| `src/queueManager.ts` | منطق القائمة والتشغيل |
-| `src/index.ts` | نقطة التصدير |
-| `src/demo.ts` | عرض تجريبي بمشغّل وهمي |
-
-## السلوك
-
-- **الأذان:** لا يستأنف التشغيل بعده إلا إذا كان يعمل قبله. الضغط على `pause()` أثناءه يلغي الاستئناف،
-  و`play()` أثناءه يؤجل التشغيل إلى ما بعده.
-- **التكرار:** `off` أو `one` أو `all` عبر `setRepeat`.
-- **الأخطاء:** يتخطى الفيديو المعطّل، ويتوقف إذا فشلت محاولات بعدد عناصر القائمة على التوالي.
-- **قوائم تشغيل يوتيوب:** يتعرف `parseInput` على روابطها، لكن `addFromInput` يعيد `null` لها
-  لأن جلب عناصرها يحتاج إلى YouTube API.
-
-## كتابة المحوّل
-
-يجب أن ينفّذ المحوّل واجهة `VideoPlayer`: الدوال `load` و`play` و`pause` و`stop`،
-وتسجيل `onEnded` و`onError`. مع YouTube IFrame API تقابلها `loadVideoById` و`playVideo`
-و`pauseVideo` و`stopVideo`، وحدثا `onStateChange` (الحالة `ENDED`) و`onError`.
-
-ملاحظة: إذا بدأ الأذان قبل أن يبدأ الفيديو فعلياً (أثناء التحميل)، فعلى المحوّل
-أن يحترم `pause()` ولا يترك التشغيل التلقائي يبدأ بعدها.
+قم بتطبيق واجهتي `StreamExtractor` و`InternalPlayerAdapter` حسب منصتك (Web / Android / Desktop / Server)، ثم مرّرهما إلى `PlaylistPlaybackManager`.
