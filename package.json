@@ -1,0 +1,23 @@
+{
+  "name": "youtube-queue-player-module",
+  "version": "1.0.0",
+  "description": "Framework-independent YouTube queue player with interruption (e.g. adhan) pause/resume support",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "demo": "tsc && node dist/demo.js",
+    "prepare": "tsc"
+  },
+  "devDependencies": {
+    "typescript": ">=5.4.0"
+  }
+}
