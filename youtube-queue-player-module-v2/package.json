@@ -1,0 +1,23 @@
+{
+  "name": "youtube-queue-player-module",
+  "version": "1.1.0",
+  "description": "WebView-independent queue, stream resolution, prefetching, and native/external player bridge.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "start": "tsc && node dist/demo.js"
+  },
+  "keywords": [
+    "playlist",
+    "queue-manager",
+    "native-player",
+    "android-tv",
+    "no-webview",
+    "typescript"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}
